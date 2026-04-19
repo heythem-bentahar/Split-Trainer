@@ -18,6 +18,8 @@ from sklearn.metrics import balanced_accuracy_score
 from torchmetrics.functional.classification import f1_score
 from ImageClassification_Task.focal_loss_fn import FocalLoss
 
+def tensor_size_bytes(tensor):
+    return tensor.nelement() * tensor.element_size()
 
 class Client(Thread):
     def __init__(self, id, *args, **kwargs):
@@ -87,6 +89,8 @@ class Client(Thread):
 
         self.loss_fn = nn.CrossEntropyLoss()
         #self.loss_fn = FocalLoss()
+        self.bytes_sent = 0
+        self.bytes_received = 0
         
        
 
@@ -280,7 +284,8 @@ class Client(Thread):
         #print("Size of output",self.outputs.size())
         
         
-
+    def tensor_size_bytes(tensor):
+        return tensor.nelement() * tensor.element_size()
 
     def forward_front(self):
         batch_data = next(self.iterator)
@@ -305,7 +310,7 @@ class Client(Thread):
             #print("Size of data:", self.data.size())
             #print("Size of clinet_activations1:", self.activations1.size())
             self.remote_activations1 = self.activations1.detach().requires_grad_(True)
-
+            self.bytes_sent += tensor_size_bytes(self.remote_activations1)
 
     def forward_front_key_value_test(self):
         #print("forward method")
@@ -321,7 +326,9 @@ class Client(Thread):
             #print("Size of data:", self.data.size())
             #print("Size of clinet_activations1:", self.activations1.size())
             self.remote_activations1 = self.activations1.detach().requires_grad_(True)
-
+            ###########################
+            self.bytes_sent += tensor_size_bytes(self.remote_activations1)
+            ###########################
 
     def get_model(self):
         model = get_object(self.socket)
@@ -330,7 +337,12 @@ class Client(Thread):
 
 
     def get_remote_activations1_grads(self):
+        grad = get_object(self.socket)
+        if self.kv_flag == 1:
+            self.bytes_received += tensor_size_bytes(grad)
         self.remote_activations1.grad = get_object(self.socket)
+        print("kv_flag:", self.kv_flag, "grad shape:", grad.shape)
+
 
 
     def get_remote_activations2(self):

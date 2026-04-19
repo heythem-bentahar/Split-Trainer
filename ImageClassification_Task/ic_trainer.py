@@ -25,7 +25,6 @@ import pandas as pd
 import matplotlib.pyplot as plt
 from scipy.interpolate import make_interp_spline
 from tqdm.auto import tqdm
-import wandb
 from sklearn.metrics import balanced_accuracy_score, confusion_matrix
 from torchmetrics.functional import f1_score
 
@@ -52,7 +51,8 @@ from ImageClassification_Task.cifarbuilder import CIFAR10DataBuilder
 from ImageClassification_Task.ic_client import Client
 from ImageClassification_Task.ic_server import ConnectedClient
 
-from config import WANDB_KEY
+# Ploting
+from utils.local_logger import LocalLogger
 
 # flags
 os.environ['CUDA_LAUNCH_BLOCKING']='1'
@@ -62,6 +62,8 @@ os.environ['CUDA_LAUNCH_BLOCKING']='1'
 """
 ImageClassification IC CLASS
 """
+def tensor_size_bytes(tensor):
+    return tensor.nelement() * tensor.element_size()
 
 class ICTrainer:
 
@@ -418,96 +420,102 @@ class ICTrainer:
         self.store_forward_mappings_kv(mode='test')
 
 
-    def train_one_epoch(self,epoch):
-        """
-        in this epoch:
-            - for every batch of data available:
-                - forward center_back model of server
-                - forward back model of client
-                - step back optimizer
-                - merge grads
-                - step center_back optimizer
-                - calculate batch metric
+    def train_one_epoch(self, epoch):
+            print(f"\n\nGeneralisation Phase Training {epoch}..........................................................................................")
 
-            - calculate epoch metric per client
-            - calculate epoch metric avg. for all clients
-            - merge model weights across clients (center_back & back)
-        """
+            self.create_iters(dl='train')
+            self.overall_f1['train'].append(0)
+            self.overall_acc['train'].append(0)
 
-        print(f"\n\nGeneralisation Phase Training {epoch}..........................................................................................")
-        num_iters = self.create_iters(dl='train')
-        self.overall_f1['train'].append(0)
-        self.overall_acc['train'].append(0)
-                
-        for client_id, client in tqdm(self.clients.items()):
+            for client_id, client in tqdm(self.clients.items()):
                 client.iterator = iter(client.train_DataLoader)
                 client.num_iterations = len(client.train_DataLoader)
-                #for it in tqdm(range(client.num_iterations * self.args.kv_factor),desc="Training"):
-                for iteration in tqdm(range(client.num_iterations),desc="Generalization Phase Training"):
+
+                # reset per-epoch communication counters
+                client.bytes_sent = 0
+                client.bytes_received = 0
+
+                for iteration in tqdm(range(client.num_iterations), desc="Generalization Phase Training"):
                     client.forward_front_key_value()
+
+                    # client -> server traffic
+                    client.bytes_sent += tensor_size_bytes(client.remote_activations1)
+
                     self.sc_clients[client_id].batchkeys = client.key
-                    
+                    self.sc_clients[client_id].remote_activations1 = client.remote_activations1
+
                     self.sc_clients[client_id].forward_center_front()
                     self.sc_clients[client_id].forward_center_back()
+
+                    # server -> client traffic
+                    client.bytes_received += tensor_size_bytes(self.sc_clients[client_id].remote_activations2)
+
                     client.remote_activations2 = self.sc_clients[client_id].remote_activations2
-                    
+
                     client.forward_back()
                     client.calculate_loss(mode='train')
-                    
-                    wandb.log({'train step loss': client.loss.item()})
-                    
+                    self.log_metric({'train step loss': client.loss.item()})
+
                     client.loss.backward()
-                    
+
                     self.sc_clients[client_id].remote_activations2 = client.remote_activations2
                     self.sc_clients[client_id].backward_center()
-                    
+
                     client.step_back()
-                    #client.back_scheduler.step()
                     client.zero_grad_back()
-                    
+
                     self.sc_clients[client_id].center_optimizer.step()
                     self.sc_clients[client_id].center_optimizer.zero_grad()
-                    
-                    f1=client.calculate_train_metric()
-                    client.train_f1[-1] += f1 
-                    
-                    #print("train f1 per iteration: ",iteration,f1)
-                    wandb.log({f'train f1 / iter: client {client_id}':f1.item()})
 
-        # calculate per epoch metrics
-        bal_accs, f1_macros = [], []
-        avg_loss = 0
-        for c_id, client in self.clients.items():
-            client.train_f1[-1] /= client.num_iterations
-            client.train_loss /= client.num_iterations
-            avg_loss += client.train_loss
-            self.overall_f1['train'][-1] += client.train_f1[-1]
-            bal_acc_client, f1_macro_client = client.get_main_metric(mode='train') 
-            bal_accs.append(bal_acc_client)
-            f1_macros.append(f1_macro_client)
-            wandb.log({f'train f1 {c_id}': client.train_f1[-1].item()})
-            wandb.log({f'train accuracy {c_id}':bal_acc_client})
-            wandb.log({f'tarin f1 macro {c_id}':f1_macro_client})
-            wandb.log({f'train loss {c_id}': client.train_loss})
-            client.train_loss = 0 # reset for next epoch
+                    f1 = client.calculate_train_metric()
+                    client.train_f1[-1] += f1
+                    self.log_metric({f'train f1 / iter: client {client_id}': f1.item()})
 
+            bal_accs, f1_macros = [], []
+            avg_loss = 0
+            avg_comm_mb = 0
 
-        # calculate per epoch metrics across clients
-        bal_acc = np.array(bal_accs).mean()
-        self.overall_acc['train'][-1]=bal_acc
-        f1_macro = np.array(f1_macros).mean()
-        self.overall_f1['train'][-1] /= self.num_clients
-        print("avg train f1 all clients: ", self.overall_f1['train'][-1].item())
-        print("avg train accuracy all clients: ", self.overall_acc['train'][-1])
-        wandb.log({'avg train f1 all clients': self.overall_f1['train'][-1].item()})
-        wandb.log({'avg train bal acc all clients': bal_acc})
-        wandb.log({'avg train f1 macro all clients': f1_macro})
-        wandb.log({'avg train loss all clients': avg_loss / self.num_clients})
-        self.merge_model_weights(epoch)
-        #if not self.pooling_mode:
-            # merge model weights (center and back)
-            #print()
-            #self.merge_model_weights(epoch)
+            for c_id, client in self.clients.items():
+                client.train_f1[-1] /= client.num_iterations
+                client.train_loss /= client.num_iterations
+                avg_loss += client.train_loss
+                self.overall_f1['train'][-1] += client.train_f1[-1]
+
+                bal_acc_client, f1_macro_client = client.get_main_metric(mode='train')
+                bal_accs.append(bal_acc_client)
+                f1_macros.append(f1_macro_client)
+
+                client_comm_mb = (client.bytes_sent + client.bytes_received) / (1024 ** 2)
+                avg_comm_mb += client_comm_mb
+
+                self.log_metric({f'train f1 {c_id}': client.train_f1[-1].item()})
+                self.log_metric({f'train accuracy {c_id}': bal_acc_client})
+                self.log_metric({f'tarin f1 macro {c_id}': f1_macro_client})
+                self.log_metric({f'train loss {c_id}': client.train_loss})
+                self.log_metric({f'comm sent mb {c_id}': client.bytes_sent / (1024 ** 2)})
+                self.log_metric({f'comm received mb {c_id}': client.bytes_received / (1024 ** 2)})
+                self.log_metric({f'comm total mb {c_id}': client_comm_mb})
+
+                client.train_loss = 0
+
+            bal_acc = np.array(bal_accs).mean()
+            self.overall_acc['train'][-1] = bal_acc
+            f1_macro = np.array(f1_macros).mean()
+            self.overall_f1['train'][-1] /= self.num_clients
+            avg_comm_mb /= self.num_clients
+
+            print("avg train f1 all clients: ", self.overall_f1['train'][-1].item())
+            print("avg train accuracy all clients: ", self.overall_acc['train'][-1])
+            print("avg communication all clients (MB): ", avg_comm_mb)
+
+            self.log_metric({'avg train f1 all clients': self.overall_f1['train'][-1].item()})
+            self.log_metric({'avg train bal acc all clients': bal_acc})
+            self.log_metric({'avg train f1 macro all clients': f1_macro})
+            self.log_metric({'avg train loss all clients': avg_loss / self.num_clients})
+            self.log_metric({'avg communication mb all clients': avg_comm_mb})
+
+            self.merge_model_weights(epoch)
+
             
     
     def train_one_epoch_personalise(self,epoch):
@@ -534,14 +542,14 @@ class ICTrainer:
                     client.forward_back_personalise()
                     client.calculate_loss(mode='train')
                     client.loss.backward()
-                    wandb.log({'train step loss': client.loss.item()})
+                    self.log_metric({'train step loss': client.loss.item()})
                     client.step_back()
                     client.zero_grad_back()
                     #client.loss.backward()
                     f1=client.calculate_train_metric()
                     client.train_f1[-1] += f1
                     #print("train f1 per iteration: ",iteration,f1)
-                    wandb.log({f'train f1 / iter: client {client_id}':f1.item()})
+                    self.log_metric({f'train f1 / iter: client {client_id}':f1.item()})
 
         # calculate per epoch metrics
         bal_accs, f1_macros = [], []
@@ -554,10 +562,10 @@ class ICTrainer:
             bal_acc_client, f1_macro_client = client.get_main_metric(mode='train') 
             bal_accs.append(bal_acc_client)
             f1_macros.append(f1_macro_client)
-            wandb.log({f'train f1 {c_id}': client.train_f1[-1].item()})
-            wandb.log({f'train accuracy {c_id}':bal_acc_client})
-            wandb.log({f'tarin f1 macro {c_id}':f1_macro_client})
-            wandb.log({f'train loss {c_id}': client.train_loss})
+            self.log_metric({f'train f1 {c_id}': client.train_f1[-1].item()})
+            self.log_metric({f'train accuracy {c_id}':bal_acc_client})
+            self.log_metric({f'tarin f1 macro {c_id}':f1_macro_client})
+            self.log_metric({f'train loss {c_id}': client.train_loss})
             client.train_loss = 0 # reset for next epoch
 
 
@@ -568,10 +576,10 @@ class ICTrainer:
         self.overall_f1['train'][-1] /= self.num_clients
         print("avg train f1 all clients: ", self.overall_f1['train'][-1].item())
         print("avg train accuracy all clients: ", self.overall_acc['train'][-1])
-        wandb.log({'avg train f1 all clients': self.overall_f1['train'][-1].item()})
-        wandb.log({'avg train bal acc all clients': bal_acc})
-        wandb.log({'avg train f1 macro all clients': f1_macro})
-        wandb.log({'avg train loss all clients': avg_loss / self.num_clients})
+        self.log_metric({'avg train f1 all clients': self.overall_f1['train'][-1].item()})
+        self.log_metric({'avg train bal acc all clients': bal_acc})
+        self.log_metric({'avg train f1 macro all clients': f1_macro})
+        self.log_metric({'avg train loss all clients': avg_loss / self.num_clients})
         
     
     @torch.no_grad()
@@ -598,11 +606,11 @@ class ICTrainer:
                     client.forward_back_personalise_test()
                     #client.forward_front_key_value_test()
                     client.calculate_loss(mode='test')
-                    wandb.log({'Validation step loss': client.loss.item()})
+                    self.log_metric({'Validation step loss': client.loss.item()})
                     f1=client.calculate_test_metric()
                     client.test_f1[-1] += f1 
                     #print("validation f1 per iteration: ",iteration,f1)
-                    wandb.log({f'Validation f1 / iter: client {client_id}':f1.item()})
+                    self.log_metric({f'Validation f1 / iter: client {client_id}':f1.item()})
                     
         # calculate per epoch metrics
         avg_loss = 0
@@ -616,10 +624,10 @@ class ICTrainer:
             bal_accs.append(bal_acc_client)
             f1_macros.append(f1_macro_client)
             self.overall_f1['test'][-1] += client.test_f1[-1]
-            wandb.log({f'Validation f1 {c_id}': client.test_f1[-1].item()})
-            wandb.log({f'Validation accuracy {c_id}':bal_acc_client})
-            wandb.log({f'Validation macro f1 {c_id}':f1_macro_client})
-            wandb.log({f'Validation loss {c_id}': client.test_loss})
+            self.log_metric({f'Validation f1 {c_id}': client.test_f1[-1].item()})
+            self.log_metric({f'Validation accuracy {c_id}':bal_acc_client})
+            self.log_metric({f'Validation macro f1 {c_id}':f1_macro_client})
+            self.log_metric({f'Validation loss {c_id}': client.test_loss})
             client.test_loss = 0 # reset for next epoch
 
         # calculate epoch metrics across clients
@@ -629,10 +637,10 @@ class ICTrainer:
         self.overall_f1['test'][-1] /= self.num_clients
         print("validation f1: ", self.overall_f1['test'][-1])
         print("validation acc: ", self.overall_acc['test'][-1])
-        wandb.log({'Validation avg f1 all clients': self.overall_f1['test'][-1].item()})
-        wandb.log({'validation avg accuracy all clients': bal_acc})
-        wandb.log({'Validation avg f1 macro all clients': bal_acc})
-        wandb.log({'Validation avg loss all clients': avg_loss / self.num_clients}) 
+        self.log_metric({'Validation avg f1 all clients': self.overall_f1['test'][-1].item()})
+        self.log_metric({'validation avg accuracy all clients': bal_acc})
+        self.log_metric({'Validation avg f1 macro all clients': f1_macro})
+        self.log_metric({'Validation avg loss all clients': avg_loss / self.num_clients}) 
 
     
     @torch.no_grad()
@@ -667,11 +675,11 @@ class ICTrainer:
                     client.remote_activations2 = self.sc_clients[client_id].remote_activations2
                     client.forward_back()
                     client.calculate_loss(mode='test')
-                    wandb.log({'Validation step loss': client.loss.item()})
+                    self.log_metric({'Validation step loss': client.loss.item()})
                     f1=client.calculate_test_metric()
                     client.test_f1[-1] += f1 
                     #print("validation f1 per iteration: ",iteration,f1)
-                    wandb.log({f'Validation f1 / iter: client {client_id}':f1.item()})
+                    self.log_metric({f'Validation f1 / iter: client {client_id}':f1.item()})
                     
         # calculate per epoch metrics
         avg_loss = 0
@@ -685,10 +693,10 @@ class ICTrainer:
             bal_accs.append(bal_acc_client)
             f1_macros.append(f1_macro_client)
             self.overall_f1['test'][-1] += client.test_f1[-1]
-            wandb.log({f'Validation f1 {c_id}': client.test_f1[-1].item()})
-            wandb.log({f'Validation accuracy {c_id}':bal_acc_client})
-            wandb.log({f'Validation macro f1 {c_id}':f1_macro_client})
-            wandb.log({f'Validation loss {c_id}': client.test_loss})
+            self.log_metric({f'Validation f1 {c_id}': client.test_f1[-1].item()})
+            self.log_metric({f'Validation accuracy {c_id}':bal_acc_client})
+            self.log_metric({f'Validation macro f1 {c_id}':f1_macro_client})
+            self.log_metric({f'Validation loss {c_id}': client.test_loss})
             client.test_loss = 0 # reset for next epoch
 
         # calculate epoch metrics across clients
@@ -698,17 +706,17 @@ class ICTrainer:
         self.overall_f1['test'][-1] /= self.num_clients
         print("validation f1: ", self.overall_f1['test'][-1])
         print("validation acc: ", self.overall_acc['test'][-1])
-        wandb.log({'Validation avg f1 all clients': self.overall_f1['test'][-1].item()})
-        wandb.log({'validation avg accuracy all clients': bal_acc})
-        wandb.log({'Validation avg f1 macro all clients': bal_acc})
-        wandb.log({'Validation avg loss all clients': avg_loss / self.num_clients}) 
+        self.log_metric({'Validation avg f1 all clients': self.overall_f1['test'][-1].item()})
+        self.log_metric({'validation avg accuracy all clients': bal_acc})
+        self.log_metric({'Validation avg f1 macro all clients': f1_macro})
+        self.log_metric({'Validation avg loss all clients': avg_loss / self.num_clients}) 
         if self.overall_acc['test'][-1] > self.best_acc:
             print(self.best_acc)
             self.best_acc = self.overall_acc['test'][-1]
             self.best_epoch = epoch
             self.early_stop_counter = 0
             print(f"MAX Validation Accuracy Score: {self.best_acc} @ epoch {self.best_epoch}")
-            wandb.log({
+            self.log_metric({
                 'max validation accuracy score':self.best_acc,
                 'max_validation_accuarcy_epoch':self.best_epoch
             })
@@ -829,17 +837,22 @@ class ICTrainer:
             total = len(targets)
             accuracy = correct / total
             #bacc = balanced_accuracy_score(targets, preds)
-            wandb.log({
-                'inference cfm': wandb.plot.confusion_matrix(
-                    preds=preds,
-                    y_true=targets,
-                    class_names=[f'{i}' for i in range(10)]
-                )
-            })
+            ################################
+            cm = confusion_matrix(targets, preds)
+
+            plt.figure(figsize=(8, 6))
+            sns.heatmap(cm, annot=True, fmt="d", cmap="Blues")
+            plt.title(f"Confusion Matrix - {c_id}")
+            plt.xlabel("Predicted")
+            plt.ylabel("True")
+            plt.tight_layout()
+            plt.savefig(self.logger.run_dir / f"confusion_matrix_{c_id}.png")
+            plt.close()
+            ##################################
 
             #print(f'inference score {c_id}: {accuracy}')
             avg_acc+=accuracy
-            wandb.log({f'inference score {c_id}': accuracy})
+            self.log_metric({f'inference score {c_id}': accuracy})
         print(f'Average inference score: {avg_acc/10}')
 
 
@@ -884,7 +897,9 @@ class ICTrainer:
                         self.clients[c_id].activation_mappings[batchkeys[i]]=local_middle_activations[i]
                 print(f"Validation Set Key Value Store Created for Client {c_id}")
                 print("Validation Set Key Value Store Length is :", len((list(self.clients[c_id].activation_mappings.keys()))))
-
+    
+    def log_metric(self, data: dict):
+        self.logger.log(data)
 
     def fit(self,):
         """
@@ -913,7 +928,7 @@ class ICTrainer:
                 print(f"Early stopping at epoch {epoch}")
                 break
 
-            wandb.log({'epoch':epoch})
+            self.log_metric({'epoch':epoch})
 
             for c_id in self.client_ids:
                 self.clients[c_id].back_model.train()
@@ -927,6 +942,11 @@ class ICTrainer:
                 self.sc_clients[c_id].center_back_model.eval()
                 
             should_save = self.test_one_epoch(epoch)
+            #####################
+            self.logger.save_csv()
+            self.logger.save_json()
+            self.logger.plot_all_main_curves()
+            #####################
             print(should_save)
             if should_save:
                 self.early_stop = False
@@ -965,6 +985,7 @@ class ICTrainer:
                 self.clear_cache()
                 #self.save_models()
                 self.inference()
+
                 
     def __init__(self,args):
         """
@@ -974,7 +995,6 @@ class ICTrainer:
 
         initialize everything:
             - data
-            - wandb logging
             - metrics
             - device
             - batch sizes
@@ -984,8 +1004,7 @@ class ICTrainer:
         """
 
         self.args = args
-        self.log_wandb = self.args.wandb
-
+        self.run_name = self.args.run_name
         self.import_module = f"ImageClassification_Task.models.{self.args.model}_split{self.args.split}"
 
         self.pooling_mode = self.args.pool
@@ -993,13 +1012,8 @@ class ICTrainer:
         # refresh key-value store every N epochs
         self.kv_refresh_rate = self.args.kv_refresh_rate
 
-        wandb.login(key=WANDB_KEY)
-        self.run = wandb.init(
-            project='med-fsl_isic2019',
-            config=vars(self.args),
-            job_type='train',
-            mode='online' if self.log_wandb else 'disabled'
-        )
+        self.run_name = getattr(self.args, "wandb_name", "local_run")
+        self.logger = LocalLogger(save_dir="./local_logs", run_name=self.run_name)
 
         self.seed()
 

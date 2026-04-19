@@ -108,18 +108,13 @@ def parse_arguments():
         default=5,
         help="refresh key-value store every kv_refresh_rate epochs, 0 = disable refresing"
     )
-
-    parser.add_argument(
-        "--wandb",
-        action="store_true",
-        default=False,
-        help="Enable wandb logging",
-    )
     
     parser.add_argument(
-        "--wandb_name",
-        help="WANDB PROJECT NAME"
-    )
+        "--run_name",
+        type=str,
+        default="local_run",
+        help="Name for local logging directory",
+    )   
 
     parser.add_argument(
         "--pretrained",

@@ -1065,6 +1065,6 @@ class ICTrainer:
 
 if __name__ == '__main__':
     args = parse_arguments()
-    trainer = ISICTrainer(args)
+    trainer = ICTrainer(args)
     trainer.fit()
     trainer.inference()
